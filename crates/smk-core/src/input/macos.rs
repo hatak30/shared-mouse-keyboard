@@ -22,9 +22,51 @@ use crate::keymap::{ev, ev_to_mac, mac_to_ev};
 
 extern "C" {
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    // Private WindowServer calls (also used by Barrier/Synergy).
+    fn CGSMainConnectionID() -> i32;
+    fn CGSSetConnectionProperty(cid: i32, target: i32, key: *const c_void, value: *const c_void) -> i32;
+}
+
+/// macOS ignores hide-cursor requests from background apps unless the app
+/// sets this WindowServer property. The app usually runs in the background
+/// (started hidden at login), so without it the parked cursor stays visible.
+/// If a future macOS drops the property, the cursor just stays visible.
+fn allow_background_cursor_hiding() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::string::CFString;
+        let key = CFString::from_static_string("SetsCursorInBackground");
+        // SAFETY: both values are valid CF objects for the duration of the call.
+        unsafe {
+            let cid = CGSMainConnectionID();
+            CGSSetConnectionProperty(
+                cid,
+                cid,
+                key.as_concrete_TypeRef() as *const c_void,
+                CFBoolean::true_value().as_concrete_TypeRef() as *const c_void,
+            );
+        }
+    });
 }
 
 static TAP_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// Where the cursor stays while another machine is controlled.
+static PARK: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+
+/// Put the cursor back if it moved while grabbing. Freezing it with
+/// CGAssociateMouseAndMouseCursorPosition doesn't always hold, and then the
+/// local cursor drifts while the other machine is being controlled.
+fn keep_parked(p: CGPoint) {
+    let park = *PARK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((x, y)) = park {
+        if (p.x - x).abs() > 0.5 || (p.y - y).abs() > 0.5 {
+            // `warp` also lifts the 250 ms input suppression a warp causes,
+            // which would otherwise stall the motion sent to the other machine.
+            warp(x, y);
+        }
+    }
+}
 
 // Device-dependent modifier bits (IOLLEvent.h) to tell left from right.
 const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
@@ -134,6 +176,9 @@ fn handle_event(
             let dx = event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X) as f64;
             let dy = event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y) as f64;
             let _ = tx.send(CapturedEvent::Motion { x: p.x, y: p.y, dx, dy });
+            if grabbing {
+                keep_parked(p);
+            }
             verdict(grabbing)
         }
         LeftMouseDown | LeftMouseUp | RightMouseDown | RightMouseUp | OtherMouseDown
@@ -202,11 +247,17 @@ fn handle_event(
 }
 
 pub fn set_grab(shared: &CaptureShared, grab: bool) {
+    let here = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .ok()
+        .and_then(|src| CGEvent::new(src).ok())
+        .map(|e| e.location());
+    *PARK.lock().unwrap_or_else(|e| e.into_inner()) = if grab { here.map(|p| (p.x, p.y)) } else { None };
     shared.set_grabbing(grab);
     // Freezing the cursor keeps delta events flowing while it stays put.
     let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(!grab);
     let main = CGDisplay::main();
     if grab {
+        allow_background_cursor_hiding();
         let _ = main.hide_cursor();
     } else {
         let _ = main.show_cursor();

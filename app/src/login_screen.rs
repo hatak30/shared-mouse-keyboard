@@ -10,6 +10,7 @@
 
 #![cfg(target_os = "macos")]
 
+use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -128,10 +129,43 @@ pub fn uninstall() -> Result<(), String> {
     run_as_admin(&script, "Shared Mouse Keyboard wants to remove its login screen helper.")
 }
 
-/// True when a real user (not root / loginwindow) owns the console.
+#[link(name = "SystemConfiguration", kind = "framework")]
+extern "C" {
+    fn SCDynamicStoreCopyConsoleUser(store: *const c_void, uid: *mut u32, gid: *mut u32) -> *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFStringGetCString(s: *const c_void, buf: *mut c_char, len: isize, encoding: u32) -> u8;
+    fn CFRelease(cf: *const c_void);
+}
+
+/// True when a real user owns the console. Apple's console-user call (QA1133)
+/// reports "loginwindow" or nothing at the login window. Checking who owns
+/// /dev/console is not enough: right after boot it can belong to a system
+/// account while the login window is up.
 fn user_logged_in() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/dev/console").map(|m| m.uid() != 0).unwrap_or(false)
+    const UTF8: u32 = 0x0800_0100;
+    let mut uid = 0u32;
+    let mut buf = [0 as c_char; 256];
+    // SAFETY: plain C calls; the returned string is released once read.
+    let name = unsafe {
+        let s = SCDynamicStoreCopyConsoleUser(std::ptr::null(), &mut uid, std::ptr::null_mut());
+        if s.is_null() {
+            return false;
+        }
+        let ok = CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as isize, UTF8) != 0;
+        CFRelease(s);
+        if !ok {
+            return false;
+        }
+        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+    };
+    is_real_user(&name, uid)
+}
+
+fn is_real_user(name: &str, uid: u32) -> bool {
+    !name.is_empty() && name != "loginwindow" && uid >= 500
 }
 
 /// Entry point for `--login-agent`.
@@ -170,6 +204,15 @@ pub fn run_agent() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_user_detection() {
+        assert!(!is_real_user("loginwindow", 0));
+        assert!(!is_real_user("", 0));
+        assert!(!is_real_user("_windowserver", 88));
+        assert!(!is_real_user("root", 0));
+        assert!(is_real_user("hatak", 501));
+    }
 
     #[test]
     fn plist_is_valid_and_escaped() {

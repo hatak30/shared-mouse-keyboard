@@ -733,6 +733,18 @@ $("#update-check").addEventListener("click", async () => {
   }
 });
 listen("update-available", (e) => showUpdate(e.payload));
+
+$("#restart-app").addEventListener("click", async () => {
+  const btn = $("#restart-app");
+  btn.disabled = true;
+  $("#restart-status").textContent = "Restarting…";
+  try {
+    await invoke("restart_app");
+  } catch (e) {
+    btn.disabled = false;
+    $("#restart-status").textContent = `Could not restart: ${e}`;
+  }
+});
 listen("update-progress", (e) => {
   const [done, total] = e.payload;
   const bar = $("#update-progress");

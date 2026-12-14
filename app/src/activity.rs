@@ -60,6 +60,7 @@ pub fn menu(app: &AppHandle, transfers: &[UiTransfer]) -> tauri::Result<(Menu<Wr
     }
     let open = MenuItem::with_id(app, "open", "Open control panel", true, None::<&str>)?;
     let home = MenuItem::with_id(app, "home", "Return cursor to this machine", true, None::<&str>)?;
+    let restart = MenuItem::with_id(app, "restart", "Restart", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     if any {
         items.push(Box::new(PredefinedMenuItem::separator(app)?));
@@ -67,6 +68,7 @@ pub fn menu(app: &AppHandle, transfers: &[UiTransfer]) -> tauri::Result<(Menu<Wr
     items.push(Box::new(open));
     items.push(Box::new(home));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    items.push(Box::new(restart));
     items.push(Box::new(quit));
     let refs: Vec<&dyn IsMenuItem<Wry>> = items.iter().map(|b| b.as_ref()).collect();
     Ok((Menu::with_items(app, &refs)?, status))

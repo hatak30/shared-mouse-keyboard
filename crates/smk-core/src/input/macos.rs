@@ -116,8 +116,11 @@ pub fn start_capture(tx: CaptureSender, shared: Arc<CaptureShared>) -> anyhow::R
                 OtherMouseDown, OtherMouseUp, ScrollWheel, KeyDown, KeyUp, FlagsChanged,
             ];
             let cb_tx = tx.clone();
+            // HID level: system shortcuts (Cmd+Shift+3/4/5 screenshots, …)
+            // are handled before a session tap sees the keys, so with a
+            // session tap they fire here while another machine is controlled.
             let tap = CGEventTap::new(
-                CGEventTapLocation::Session,
+                CGEventTapLocation::HID,
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::Default,
                 events,

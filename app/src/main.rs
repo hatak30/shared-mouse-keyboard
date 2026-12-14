@@ -272,6 +272,18 @@ async fn install_update(app: AppHandle) -> R<()> {
         state.installing.store(false, Ordering::SeqCst);
         return Err(e);
     }
+    restart(app).await
+}
+
+/// Restart the app, and with it the sharing engine (it runs in this process).
+/// Useful when input or the connection gets stuck.
+#[tauri::command]
+async fn restart_app(app: AppHandle) -> R<()> {
+    restart(app).await
+}
+
+async fn restart(app: AppHandle) -> ! {
+    tracing::info!("restarting");
     // Give the cursor back before the app goes away for a moment.
     app.state::<App>().engine.send(Command::ReturnHome);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -375,6 +387,10 @@ fn main() {
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "open" => show_window(app),
                     "home" => tray_engine.send(Command::ReturnHome),
+                    "restart" => {
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(restart(app));
+                    }
                     "quit" => {
                         tray_engine.send(Command::ReturnHome);
                         app.exit(0);
@@ -443,6 +459,7 @@ fn main() {
             get_update,
             check_update,
             install_update,
+            restart_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running application");

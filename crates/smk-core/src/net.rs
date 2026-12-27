@@ -4,17 +4,19 @@
 //! transfer instead and is handed to the engine as a raw stream.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::protocol::{read_frame, write_frame, Message};
+use crate::protocol::{read_frame_max, write_frame, Message, MAX_FRAME, MAX_FRAME_UNPAIRED};
 use crate::tls::fingerprint;
 
 pub type ConnId = u64;
@@ -25,6 +27,39 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 pub type BoxStream = Box<dyn Stream>;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// What the engine and a connection's reader tell each other.
+#[derive(Default)]
+pub struct Link {
+    /// Set by the engine: this machine is paired and may send big frames.
+    pub trusted: AtomicBool,
+    /// When data last arrived (ms since [`START`]). Counted per read, not per
+    /// message, so a big clipboard on a slow network isn't taken for silence.
+    last_data: AtomicU64,
+}
+
+impl Link {
+    fn touch(&self) {
+        self.last_data.store(START.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    /// How long nothing at all has arrived.
+    pub fn silent_for(&self) -> Duration {
+        START.elapsed().saturating_sub(Duration::from_millis(self.last_data.load(Ordering::Relaxed)))
+    }
+}
+
+struct Tracked<R>(R, Arc<Link>);
+
+impl<R: AsyncRead + Unpin> AsyncRead for Tracked<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let r = Pin::new(&mut self.0).poll_read(cx, buf);
+        if r.is_ready() {
+            self.1.touch();
+        }
+        r
+    }
+}
 
 pub enum NetEvent {
     Connected {
@@ -34,6 +69,7 @@ pub enum NetEvent {
         outbound: bool,
         tx: UnboundedSender<Message>,
         abort: tokio::task::AbortHandle,
+        link: Arc<Link>,
     },
     Message { conn: ConnId, msg: Message },
     Closed { conn: ConnId, reason: String },
@@ -81,7 +117,7 @@ pub async fn listen(port: u16, acceptor: TlsAcceptor, events: EventTx) -> anyhow
                         let Some(fp) = fp else { return };
                         let mut tls = tls;
                         // The first frame tells a peer connection from a transfer.
-                        let first = match tokio::time::timeout(Duration::from_secs(10), read_frame(&mut tls)).await {
+                        let first = match tokio::time::timeout(Duration::from_secs(10), read_frame_max(&mut tls, || MAX_FRAME_UNPAIRED)).await {
                             Ok(Ok(m)) => m,
                             _ => return,
                         };
@@ -159,7 +195,10 @@ async fn run_conn<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let conn = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (rd, mut wr) = tokio::io::split(stream);
+    let link = Arc::new(Link::default());
+    link.touch();
+    let mut rd = Tracked(rd, link.clone());
     let (tx, mut rx) = unbounded_channel::<Message>();
 
     let writer = tokio::spawn(async move {
@@ -174,12 +213,14 @@ async fn run_conn<S>(
     // `Connected` (and the first frame), or early messages would be dropped.
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
     let ev = events.clone();
+    let limit = link.clone();
     let reader = tokio::spawn(async move {
         if go_rx.await.is_err() {
             return "closed".to_string();
         }
         loop {
-            match read_frame(&mut rd).await {
+            let max = || if limit.trusted.load(Ordering::Relaxed) { MAX_FRAME } else { MAX_FRAME_UNPAIRED };
+            match read_frame_max(&mut rd, max).await {
                 Ok(msg) => {
                     if ev.send(NetEvent::Message { conn, msg }).is_err() {
                         return "engine stopped".to_string();
@@ -197,6 +238,7 @@ async fn run_conn<S>(
         outbound,
         tx,
         abort: reader.abort_handle(),
+        link,
     });
     if let Some(msg) = first {
         let _ = events.send(NetEvent::Message { conn, msg });

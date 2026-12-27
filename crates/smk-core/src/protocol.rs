@@ -10,8 +10,10 @@ use crate::layout::Layout;
 
 /// Bumped whenever the message format changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 2;
-/// Hard cap for a single frame (clipboard with files can be large).
+/// Hard cap for a single frame (clipboard images can be large).
 pub const MAX_FRAME: usize = 512 * 1024 * 1024;
+/// Cap for machines that aren't paired: they only introduce themselves and pair.
+pub const MAX_FRAME_UNPAIRED: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Os {
@@ -55,10 +57,16 @@ impl Rect {
     pub fn center(&self) -> (f64, f64) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
+    /// False for a screen no cursor can be on (e.g. 0×0, reported while no
+    /// display is active).
+    pub fn is_usable(&self) -> bool {
+        [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite()) && self.w >= 1.0 && self.h >= 1.0
+    }
+    /// Never panics, unlike `f64::clamp`, whatever the size of the rectangle.
     pub fn clamp(&self, x: f64, y: f64) -> (f64, f64) {
         (
-            x.clamp(self.x, self.right() - 1.0),
-            y.clamp(self.y, self.bottom() - 1.0),
+            x.min(self.right() - 1.0).max(self.x),
+            y.min(self.bottom() - 1.0).max(self.y),
         )
     }
 }
@@ -119,7 +127,8 @@ pub enum Message {
     Hello(Hello),
     /// Initiator asks the receiver to display a pairing code.
     PairRequest,
-    /// Initiator sends the code the user typed in.
+    /// Up to 0.4.4: the code itself. No longer accepted (it could be worked
+    /// out without seeing it); kept so the message numbering stays the same.
     PairCode(String),
     PairResult { ok: bool, reason: String },
     /// Sender takes control of the receiver; cursor appears at (x, y).
@@ -141,6 +150,20 @@ pub enum Message {
     FileData { index: u32, data: Vec<u8> },
     FilesDone,
     FilesError(String),
+    // Since 0.4.5. Older versions close the connection on messages they don't
+    // know: only send these to machines that are new enough.
+    /// Initiator, once the user typed the code: first half of the key
+    /// exchange (see [`crate::pairing`]).
+    PairStart(Vec<u8>),
+    /// Receiver's half of the key exchange.
+    PairReply(Vec<u8>),
+    /// Initiator proves it was given the right code. Also carries its layout.
+    PairConfirm { proof: [u8; 32], layout: Layout },
+    /// Receiver accepts, proves it knows the code too, and sends the combined
+    /// layout.
+    PairAccept { proof: [u8; 32], layout: Layout },
+    /// The sender doesn't consider the receiver paired (any more).
+    Unpaired,
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &Message) -> anyhow::Result<()> {
@@ -153,8 +176,13 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &Message) -> any
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> anyhow::Result<Message> {
+    read_frame_max(r, || MAX_FRAME).await
+}
+
+/// `max` is asked once the frame's size is known.
+pub async fn read_frame_max<R: AsyncRead + Unpin>(r: &mut R, max: impl FnOnce() -> usize) -> anyhow::Result<Message> {
     let len = r.read_u32().await? as usize;
-    anyhow::ensure!(len <= MAX_FRAME, "frame too large: {len}");
+    anyhow::ensure!(len <= max(), "frame too large: {len}");
     // Grow the buffer as data actually arrives instead of trusting the
     // length prefix, so an unauthenticated peer cannot make us allocate
     // hundreds of MB by sending a 4-byte header.
@@ -167,6 +195,16 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> anyhow::Result<Messa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_survives_empty_screens() {
+        let r = Rect { x: 5.0, y: 0.0, w: 0.0, h: 0.0 };
+        assert!(!r.is_usable());
+        assert_eq!(r.clamp(100.0, 100.0), (5.0, 0.0));
+        let r = Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 };
+        assert!(r.is_usable());
+        assert_eq!(r.clamp(100.0, -3.0), (99.0, 0.0));
+    }
 
     #[tokio::test]
     async fn frame_roundtrip_and_truncated_header() {

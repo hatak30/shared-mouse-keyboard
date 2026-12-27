@@ -381,9 +381,13 @@ function machineCard(p) {
       codeDrafts[p.node_id] = "";
     });
     extra = el("div", { class: "code-entry" },
-      el("p", {}, `Enter the 6-digit code now shown on ${p.name}:`), form,
+      el("p", {}, `Click Allow on ${p.name}, then enter the 6-digit code it shows:`), form,
       pairing.error ? el("div", { class: "err" }, pairing.error) : null);
     setTimeout(() => input.focus(), 0);
+  } else if (pairing && pairing.kind === "outdated") {
+    extra = el("div", { class: "code-entry" },
+      el("div", { class: "err" }, `${p.name} runs an older version that can't pair with this one. Update the app there first.`),
+      el("button", { class: "btn small", onclick: () => call("cancel_pair", { nodeId: p.node_id }) }, "OK"));
   } else if (pairing && pairing.kind === "declined") {
     extra = el("div", { class: "code-entry" },
       el("div", { class: "err" }, `${p.name} is not accepting pairing requests. Pair from ${p.name} instead, or allow requests in its Settings.`),
@@ -429,7 +433,8 @@ $("#add-form").addEventListener("submit", (e) => {
 // Pairing request modal (we show the code).
 let modalNode = null;
 function renderPairModal() {
-  const showing = state.peers.find((p) => p.pairing && p.pairing.kind === "show_code");
+  const showing = state.peers.find((p) => p.pairing && p.pairing.kind === "show_code")
+    || state.peers.find((p) => p.pairing && p.pairing.kind === "asking");
   const modal = $("#pair-modal");
   if (!showing) {
     modal.classList.add("hidden");
@@ -439,11 +444,17 @@ function renderPairModal() {
   modalNode = showing.node_id;
   $("#pair-modal-name").textContent = showing.name;
   $("#pair-modal-name2").textContent = showing.name;
-  $("#pair-modal-code").textContent = showing.pairing.code;
+  const allowed = showing.pairing.kind === "show_code";
+  $("#pair-modal-code").textContent = allowed ? showing.pairing.code : "";
+  $("#pair-modal-show").classList.toggle("hidden", !allowed);
+  $("#pair-modal-allow").classList.toggle("hidden", allowed);
   modal.classList.remove("hidden");
 }
 $("#pair-modal-block").addEventListener("click", () => {
   if (modalNode) call("block", { nodeId: modalNode });
+});
+$("#pair-modal-allow").addEventListener("click", () => {
+  if (modalNode) call("allow_pair", { nodeId: modalNode });
 });
 $("#pair-modal-cancel").addEventListener("click", () => {
   if (modalNode) call("cancel_pair", { nodeId: modalNode });

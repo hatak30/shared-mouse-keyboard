@@ -129,6 +129,12 @@ impl CaptureShared {
         }
     }
 
+    /// Button releases may have been missed: don't treat any as still held.
+    #[allow(dead_code)] // only some backends can miss events
+    pub(crate) fn forget_buttons(&self) {
+        self.local_buttons.lock().clear();
+    }
+
     pub fn any_local_button(&self) -> bool {
         !self.local_buttons.lock().is_empty()
     }

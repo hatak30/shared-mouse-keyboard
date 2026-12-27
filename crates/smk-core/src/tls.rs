@@ -95,14 +95,6 @@ pub fn fingerprint(cert_der: &[u8]) -> String {
     hex::encode(Sha256::digest(cert_der))
 }
 
-/// Short code both sides can compute from the two fingerprints.
-pub fn pairing_code(fp_a: &str, fp_b: &str) -> String {
-    let (lo, hi) = if fp_a <= fp_b { (fp_a, fp_b) } else { (fp_b, fp_a) };
-    let digest = Sha256::digest(format!("smk-pair-v1|{lo}|{hi}").as_bytes());
-    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
-    format!("{n:06}")
-}
-
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())
 }
@@ -179,17 +171,5 @@ impl ClientCertVerifier for AcceptAnyCert {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         provider().signature_verification_algorithms.supported_schemes()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn code_is_symmetric() {
-        assert_eq!(pairing_code("aa", "bb"), pairing_code("bb", "aa"));
-        assert_ne!(pairing_code("aa", "bb"), pairing_code("aa", "cc"));
-        assert_eq!(pairing_code("aa", "bb").len(), 6);
     }
 }

@@ -15,22 +15,32 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
-use crate::clipboard::{Clip, ClipboardHandle, ReadOptions};
+use crate::clipboard::{Clip, ClipboardHandle, FakeClipboard, ReadOptions};
 use crate::config::{BlockedPeer, Config, Settings, TrustedPeer};
 use crate::discovery::{self, Discovered};
 use crate::input::{self, CaptureShared, CapturedEvent, Injector};
 use crate::keymap::{self, ev};
 use crate::layout::{Direction, Layout};
-use crate::net::{self, ConnId, NetEvent};
+use crate::net::{self, ConnId, Link, NetEvent};
+use crate::pairing;
 use crate::paste::{self, PasteTarget};
 use crate::permissions::{self, Permission};
 use crate::protocol::{ClipboardData, Hello, InputEvent, Message, MouseButton, Os, Rect, PROTOCOL_VERSION};
-use crate::tls::{pairing_code, Identity};
+use crate::tls::Identity;
 use crate::transfer::{self, FileOffer, LocalOffer};
 
 const MAX_PAIR_ATTEMPTS: u32 = 3;
 /// PairResult reason when a machine doesn't accept pairing requests.
 const DECLINED: &str = "declined";
+/// PairResult reason when a code arrives before the user allowed the request.
+const NOT_ALLOWED_YET: &str = "no pairing in progress";
+/// First version with the current pairing exchange and `Message::Unpaired`.
+const NEW_PAIRING: (u32, u32, u32) = (0, 4, 5);
+/// Machines send a ping every 3 s; one that is silent for longer than this
+/// is gone (power loss, sleep, network drop).
+const SILENCE_LIMIT: Duration = Duration::from_secs(10);
+/// How long after writing the clipboard its change notification may arrive.
+const ECHO_WINDOW: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------- UI state
 
@@ -39,10 +49,14 @@ const DECLINED: &str = "declined";
 pub enum UiPairing {
     /// We asked the peer to pair; the user must type the code shown there.
     EnterCode { error: Option<String> },
-    /// The peer asked to pair; show this code to the user.
+    /// The peer asked to pair; the user must allow it first.
+    Asking,
+    /// Allowed: show this code to the user.
     ShowCode { code: String },
     /// We asked, but the peer doesn't accept pairing requests.
     Declined,
+    /// The peer runs a version whose pairing isn't safe / compatible.
+    Outdated,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,6 +156,8 @@ pub enum Command {
     Pair(Uuid),
     SubmitCode(Uuid, String),
     CancelPair(Uuid),
+    /// Accept this machine's pairing request: show it a code to type.
+    AllowPair(Uuid),
     Unpair(Uuid),
     /// Reject this machine's pairing requests from now on (unpairs it too).
     Block(Uuid),
@@ -162,6 +178,9 @@ pub enum Command {
     /// Internal: paste again into this app (files are on the clipboard now).
     #[doc(hidden)]
     Repaste(i64),
+    /// Internal: what the clipboard holds after we wrote to it.
+    #[doc(hidden)]
+    ClipWritten([u8; 32]),
     /// Internal: delete received copies that are no longer needed; the
     /// paths are the files on the clipboard now (kept).
     #[doc(hidden)]
@@ -181,6 +200,8 @@ pub struct StartOptions {
     /// Use the real OS input hooks / injection. Disabled in tests.
     pub os_input: bool,
     pub clipboard: bool,
+    /// Use this instead of the real clipboard (tests).
+    pub fake_clipboard: Option<FakeClipboard>,
     pub discovery: bool,
     /// Fixed screen geometry (tests).
     pub screen: Option<Rect>,
@@ -200,6 +221,7 @@ impl Default for StartOptions {
             port: None,
             os_input: true,
             clipboard: true,
+            fake_clipboard: None,
             discovery: true,
             screen: None,
             inject_sink: None,
@@ -237,18 +259,23 @@ pub type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
 enum PairState {
     None,
     /// We initiated; waiting for the user to type the peer's code.
-    Initiated { attempts: u32, error: Option<String> },
-    /// We sent a code and wait for the peer's verdict.
+    Initiated { error: Option<String> },
+    /// The code was typed; proving it to the peer.
     Submitted,
-    /// Peer initiated; we display the code.
-    Showing { attempts: u32 },
+    /// Peer initiated; waiting for our user to allow it.
+    Asking,
+    /// Allowed; we display the code.
+    Showing { code: String, attempts: u32 },
     /// We asked, but the peer doesn't accept pairing requests.
     Declined,
+    /// The peer's version can't pair with this one.
+    Outdated,
 }
 
 struct Peer {
     tx: UnboundedSender<Message>,
     abort: tokio::task::AbortHandle,
+    link: Arc<Link>,
     fingerprint: String,
     addr: SocketAddr,
     outbound: bool,
@@ -256,6 +283,9 @@ struct Peer {
     screen: Option<Rect>,
     trusted: bool,
     pairing: PairState,
+    /// Our half of a running pairing exchange, then its result.
+    pair_exchange: Option<pairing::Exchange>,
+    pair_key: Option<pairing::Key>,
 }
 
 impl Peer {
@@ -265,6 +295,25 @@ impl Peer {
     fn send(&self, m: Message) {
         let _ = self.tx.send(m);
     }
+    fn set_trusted(&mut self, trusted: bool) {
+        self.trusted = trusted;
+        self.link.trusted.store(trusted, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn set_pairing(&mut self, s: PairState) {
+        self.pairing = s;
+        self.pair_exchange = None;
+        self.pair_key = None;
+    }
+    /// Understands the messages added in 0.4.5.
+    fn is_current(&self) -> bool {
+        self.hello.as_ref().is_some_and(|h| version(&h.app_version) >= NEW_PAIRING)
+    }
+}
+
+fn version(s: &str) -> (u32, u32, u32) {
+    let mut n = s.split(['.', '-', '+']).map(|p| p.parse().unwrap_or(0));
+    let mut next = || n.next().unwrap_or(0);
+    (next(), next(), next())
 }
 
 enum Control {
@@ -334,7 +383,9 @@ struct Engine {
     /// The V of a paste chord from the controlling machine was swallowed.
     remote_paste_v: bool,
     transfers: Vec<Xfer>,
-    clip_ignore_until: Instant,
+    /// Our own last write as the clipboard returns it, and when: its change
+    /// notification isn't a new copy.
+    clip_echo: Option<([u8; 32], Instant)>,
     clip_last_hash: Option<[u8; 32]>,
     clip_pending: Option<Instant>,
     log: VecDeque<LogEntry>,
@@ -379,7 +430,9 @@ pub async fn start(opts: StartOptions, on_change: ChangeCallback) -> anyhow::Res
         drop(disc_tx);
     }
 
-    let clipboard = if opts.clipboard {
+    let clipboard = if let Some(fake) = &opts.fake_clipboard {
+        Some(fake.start(clip_change_tx))
+    } else if opts.clipboard {
         match ClipboardHandle::start(clip_change_tx) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -392,6 +445,12 @@ pub async fn start(opts: StartOptions, on_change: ChangeCallback) -> anyhow::Res
     };
 
     let screen = opts.screen.unwrap_or_else(|| input::screen_bounds(cfg.settings.fallback_screen));
+    let screen = if screen.is_usable() {
+        screen
+    } else {
+        let (w, h) = cfg.settings.fallback_screen;
+        Rect { x: 0.0, y: 0.0, w: w.max(1) as f64, h: h.max(1) as f64 }
+    };
     let state = Arc::new(RwLock::new(UiState {
         me: UiMe {
             node_id: cfg.node_id,
@@ -448,7 +507,7 @@ pub async fn start(opts: StartOptions, on_change: ChangeCallback) -> anyhow::Res
         paste_resolving: None,
         remote_paste_v: false,
         transfers: Vec::new(),
-        clip_ignore_until: Instant::now(),
+        clip_echo: None,
         clip_last_hash: None,
         clip_pending: None,
         log: VecDeque::new(),
@@ -496,10 +555,8 @@ impl Engine {
                 Some(cmd) = cmd_rx.recv() => self.on_command(cmd),
                 Some(d) = disc_rx.recv() => self.on_discovered(d),
                 Some(()) = clip_change_rx.recv() => {
-                    if Instant::now() >= self.clip_ignore_until {
-                        // Debounce: apps often write several formats in a row.
-                        self.clip_pending = Some(Instant::now() + Duration::from_millis(250));
-                    }
+                    // Debounce: apps often write several formats in a row.
+                    self.clip_pending = Some(Instant::now() + Duration::from_millis(250));
                 }
                 Some(data) = clip_rx.recv() => self.broadcast_clipboard(data),
                 Some(offer) = offer_rx.recv() => self.on_local_offer(offer),
@@ -651,11 +708,12 @@ impl Engine {
 
     fn on_net(&mut self, ev: NetEvent) {
         match ev {
-            NetEvent::Connected { conn, fingerprint, addr, outbound, tx, abort } => {
+            NetEvent::Connected { conn, fingerprint, addr, outbound, tx, abort, link } => {
                 let trusted = self.cfg.trusted_by_fingerprint(&fingerprint).is_some();
-                let peer = Peer {
+                let mut peer = Peer {
                     tx,
                     abort,
+                    link,
                     fingerprint,
                     addr,
                     outbound,
@@ -663,7 +721,10 @@ impl Engine {
                     screen: None,
                     trusted,
                     pairing: PairState::None,
+                    pair_exchange: None,
+                    pair_key: None,
                 };
+                peer.set_trusted(trusted);
                 peer.send(self.hello());
                 self.peers.insert(conn, peer);
             }
@@ -706,19 +767,40 @@ impl Engine {
             Message::Ping => peer.send(Message::Pong),
             Message::Pong => {}
             Message::PairRequest => self.on_pair_request(conn),
-            Message::PairCode(code) => self.on_pair_code(conn, code),
+            Message::PairCode(_) => peer.send(Message::PairResult { ok: false, reason: DECLINED.into() }),
+            Message::PairStart(msg) => self.on_pair_start(conn, &msg),
+            Message::PairReply(msg) => self.on_pair_reply(conn, &msg),
+            Message::PairConfirm { proof, layout } => self.on_pair_confirm(conn, proof, layout),
+            Message::PairAccept { proof, layout } => self.on_pair_accept(conn, proof, layout),
             Message::PairResult { ok, reason } => self.on_pair_result(conn, ok, reason),
             // Everything below requires a paired machine.
             _ if !trusted => {
                 tracing::warn!("ignoring message from unpaired peer {}", peer.addr);
+                // It thinks we're paired (it was offline when we unpaired it):
+                // tell it, or its cursor would disappear into this machine.
+                if peer.is_current() && !matches!(msg, Message::Unpaired) {
+                    peer.send(Message::Unpaired);
+                }
+            }
+            Message::Unpaired => {
+                let Some(node) = peer.node_id() else { return };
+                let name = self.node_name(node);
+                self.forget(node);
+                self.save();
+                self.log(format!("{name} removed this machine: no longer paired"));
             }
             Message::Screen(r) => {
                 if let Some(p) = self.peers.get_mut(&conn) {
-                    p.screen = Some(r);
+                    p.screen = Some(r).filter(Rect::is_usable);
                 }
                 if let Control::Remote { conn: c, rect, .. } = &mut self.control {
                     if *c == conn {
-                        *rect = r;
+                        if r.is_usable() {
+                            *rect = r;
+                        } else {
+                            let center = self.screen.center();
+                            self.return_local(center);
+                        }
                     }
                 }
                 self.dirty = true;
@@ -729,6 +811,9 @@ impl Engine {
                 if !matches!(self.control, Control::Local) {
                     let c = self.screen.center();
                     self.return_local(c);
+                }
+                if self.controlled_by.is_some_and(|c| c != conn) {
+                    self.end_controlled();
                 }
                 self.controlled_by = Some(conn);
                 let name = self.peers.get(&conn).and_then(|p| p.hello.as_ref()).map(|h| h.name.clone());
@@ -779,18 +864,21 @@ impl Engine {
             .peers
             .iter()
             .find(|(c, p)| **c != conn && p.node_id() == Some(h.node_id))
-            .map(|(c, p)| (*c, p.outbound));
-        if let Some((other, other_outbound)) = dup {
+            .map(|(c, p)| (*c, p.outbound, p.trusted));
+        if let Some((other, other_outbound, other_trusted)) = dup {
             let preferred_outbound = me < h.node_id;
             let this_outbound = self.peers[&conn].outbound;
-            let drop_conn = if this_outbound == preferred_outbound && other_outbound != preferred_outbound {
+            let this_trusted = self.peers[&conn].trusted;
+            let drop_conn = if this_trusted != other_trusted {
+                // A stranger claiming to be a paired machine must not get
+                // the real one disconnected.
+                if this_trusted { other } else { conn }
+            } else if this_outbound == preferred_outbound && other_outbound != preferred_outbound {
                 other
             } else {
                 conn
             };
-            if let Some(p) = self.peers.remove(&drop_conn) {
-                p.abort.abort();
-            }
+            self.drop_peer(drop_conn);
             if drop_conn == conn {
                 return;
             }
@@ -800,13 +888,13 @@ impl Engine {
         // A trusted fingerprint must belong to the node id we paired with.
         if let Some(t) = self.cfg.trusted.iter_mut().find(|t| t.fingerprint == peer.fingerprint) {
             if t.node_id != h.node_id {
-                peer.trusted = false;
+                peer.set_trusted(false);
             } else {
                 t.name = h.name.clone();
                 t.last_addr = Some(format!("{}:{}", peer.addr.ip(), h.port));
             }
         }
-        peer.screen = Some(h.screen);
+        peer.screen = Some(h.screen).filter(Rect::is_usable);
         let trusted = peer.trusted;
         let name = h.name.clone();
         let layout = h.layout.clone();
@@ -824,6 +912,20 @@ impl Engine {
         self.dirty = true;
     }
 
+    /// Close a connection and let go of anything held through it.
+    fn drop_peer(&mut self, conn: ConnId) {
+        let Some(p) = self.peers.remove(&conn) else { return };
+        p.abort.abort();
+        if matches!(self.control, Control::Remote { conn: c, .. } if c == conn) {
+            let center = self.screen.center();
+            self.return_local(center);
+        }
+        if self.controlled_by == Some(conn) {
+            self.end_controlled();
+        }
+        self.dirty = true;
+    }
+
     fn on_discovered(&mut self, d: Discovered) {
         let id = d.beacon.node_id;
         let known = self.peer_by_node(id).is_some();
@@ -835,6 +937,14 @@ impl Engine {
     }
 
     fn periodic(&mut self) {
+        let silent: Vec<ConnId> =
+            self.peers.iter().filter(|(_, p)| p.link.silent_for() > SILENCE_LIMIT).map(|(c, _)| *c).collect();
+        for conn in silent {
+            if let Some(h) = self.peers[&conn].hello.clone() {
+                self.log(format!("Disconnected from {}: it stopped responding", h.name));
+            }
+            self.drop_peer(conn);
+        }
         // Reconnect to trusted peers and manual addresses.
         let connected: HashSet<Uuid> = self.peers.values().filter_map(|p| p.node_id()).collect();
         let mut targets = Vec::new();
@@ -866,7 +976,9 @@ impl Engine {
             .opts
             .screen
             .unwrap_or_else(|| input::screen_bounds(self.cfg.settings.fallback_screen));
-        if screen != self.screen {
+        // Without an active display the old size stays: older versions crash
+        // on an empty screen.
+        if screen != self.screen && screen.is_usable() {
             self.screen = screen;
             if let Some(i) = self.injector.as_mut() {
                 i.set_bounds(screen);
@@ -893,7 +1005,17 @@ impl Engine {
         let accept = self.cfg.settings.accept_pairing;
         let Some(p) = self.peers.get(&conn) else { return };
         let blocked = p.node_id().is_none_or(|n| self.cfg.is_blocked(n, &p.fingerprint));
-        if blocked || !accept {
+        if !p.is_current() {
+            p.send(Message::PairResult { ok: false, reason: DECLINED.into() });
+            if !blocked && accept {
+                let name = p.hello.as_ref().map(|h| h.name.clone()).unwrap_or_default();
+                self.peers.get_mut(&conn).unwrap().set_pairing(PairState::Outdated);
+                self.log(format!("{name} wants to pair, but its app is too old — update it first"));
+            }
+            return;
+        }
+        // The login-screen helper has nobody to ask.
+        if blocked || !accept || self.cfg.read_only {
             // Same answer either way, so a blocked machine can't tell.
             p.send(Message::PairResult { ok: false, reason: DECLINED.into() });
             if !blocked {
@@ -903,30 +1025,114 @@ impl Engine {
             return;
         }
         let Some(p) = self.peers.get_mut(&conn) else { return };
-        p.pairing = PairState::Showing { attempts: 0 };
+        p.set_pairing(PairState::Asking);
         let name = p.hello.as_ref().map(|h| h.name.clone()).unwrap_or_default();
-        self.log(format!("{name} wants to pair — enter the code shown here on {name}"));
+        self.log(format!("{name} wants to pair — allow it here to see the code"));
     }
 
-    fn on_pair_code(&mut self, conn: ConnId, code: String) {
+    /// Showing the code: a guess comes in. It counts as an attempt right
+    /// away, since the peer may never send the proof.
+    fn on_pair_start(&mut self, conn: ConnId, msg: &[u8]) {
         let my_fp = self.identity.fingerprint.clone();
         let Some(p) = self.peers.get_mut(&conn) else { return };
-        let PairState::Showing { attempts } = p.pairing.clone() else {
-            p.send(Message::PairResult { ok: false, reason: "no pairing in progress".into() });
+        let PairState::Showing { code, attempts } = p.pairing.clone() else {
+            p.send(Message::PairResult { ok: false, reason: NOT_ALLOWED_YET.into() });
             return;
         };
-        let expected = pairing_code(&my_fp, &p.fingerprint);
-        if code.trim() == expected {
-            p.pairing = PairState::None;
-            p.send(Message::PairResult { ok: true, reason: String::new() });
-            self.trust(conn);
-        } else if attempts + 1 >= MAX_PAIR_ATTEMPTS {
-            p.pairing = PairState::None;
-            p.send(Message::PairResult { ok: false, reason: "too many wrong codes".into() });
-            self.log("Pairing cancelled after too many wrong codes");
+        if attempts >= MAX_PAIR_ATTEMPTS {
+            self.pair_rejected(conn, attempts);
+            return;
+        }
+        p.set_pairing(PairState::Showing { code: code.clone(), attempts: attempts + 1 });
+        let (exchange, reply) = pairing::start_responder(&code, &my_fp, &p.fingerprint);
+        p.pair_key = exchange.finish(msg);
+        if p.pair_key.is_some() {
+            p.send(Message::PairReply(reply));
         } else {
-            p.pairing = PairState::Showing { attempts: attempts + 1 };
-            p.send(Message::PairResult { ok: false, reason: "wrong code".into() });
+            self.pair_rejected(conn, attempts + 1);
+        }
+    }
+
+    /// Typed the code: prove it.
+    fn on_pair_reply(&mut self, conn: ConnId, msg: &[u8]) {
+        let layout = self.cfg.layout.clone();
+        let Some(p) = self.peers.get_mut(&conn) else { return };
+        let Some(key) = p.pair_exchange.take().and_then(|e| e.finish(msg)) else { return };
+        p.send(Message::PairConfirm { proof: key.initiator_proof(), layout });
+        p.pair_key = Some(key);
+    }
+
+    /// Showing the code: did the peer get it right?
+    fn on_pair_confirm(&mut self, conn: ConnId, proof: pairing::Proof, their_layout: Layout) {
+        let Some(p) = self.peers.get_mut(&conn) else { return };
+        let PairState::Showing { attempts, .. } = p.pairing else { return };
+        let Some(key) = p.pair_key.take() else { return };
+        if key.initiator_proof() != proof {
+            self.pair_rejected(conn, attempts);
+            return;
+        }
+        // Combine both layouts here, so both machines end up with the same
+        // one and neither loses its other neighbours.
+        let Some(name) = self.trust(conn) else { return };
+        let mut layout = self.cfg.layout.clone();
+        if their_layout.validate().is_ok() {
+            layout.merge(&their_layout);
+        }
+        if let Some(n) = self.peers[&conn].node_id() {
+            layout.ensure(n, &name);
+        }
+        if layout.validate().is_ok() {
+            self.cfg.layout = layout;
+        }
+        self.cfg.layout.version = self.cfg.layout.version.max(their_layout.version);
+        self.bump_layout();
+        self.save();
+        let layout = self.cfg.layout.clone();
+        self.send_to(conn, Message::PairAccept { proof: key.responder_proof(), layout: layout.clone() });
+        self.broadcast_trusted(&Message::Layout(layout));
+        self.log(format!("Paired with {name}"));
+    }
+
+    /// Typed the code: the peer accepted. Make sure it knows the code too.
+    fn on_pair_accept(&mut self, conn: ConnId, proof: pairing::Proof, layout: Layout) {
+        let Some(p) = self.peers.get_mut(&conn) else { return };
+        if !matches!(p.pairing, PairState::Submitted) {
+            return;
+        }
+        let Some(key) = p.pair_key.take() else { return };
+        if key.responder_proof() != proof {
+            p.set_pairing(PairState::None);
+            self.log("Pairing failed: the other machine could not prove it knows the code");
+            return;
+        }
+        let Some(name) = self.trust(conn) else { return };
+        if layout.validate().is_ok() {
+            self.cfg.layout = layout;
+        }
+        // Normally both are in it already.
+        let (id, my_name) = (self.cfg.node_id, self.cfg.name.clone());
+        let mut changed = self.cfg.layout.ensure(id, &my_name);
+        if let Some(n) = self.peers[&conn].node_id() {
+            changed |= self.cfg.layout.ensure(n, &name);
+        }
+        if changed {
+            self.bump_layout();
+        }
+        self.save();
+        self.broadcast_trusted(&Message::Layout(self.cfg.layout.clone()));
+        self.log(format!("Paired with {name}"));
+    }
+
+    fn pair_rejected(&mut self, conn: ConnId, attempts: u32) {
+        let Some(p) = self.peers.get_mut(&conn) else { return };
+        let last = attempts >= MAX_PAIR_ATTEMPTS;
+        if last {
+            p.set_pairing(PairState::None);
+        }
+        let reason = if last { "too many wrong codes" } else { "wrong code" };
+        p.send(Message::PairResult { ok: false, reason: reason.into() });
+        if last {
+            self.log("Pairing cancelled after too many wrong codes");
         }
         self.dirty = true;
     }
@@ -936,36 +1142,41 @@ impl Engine {
         if !ok && reason == "cancelled" {
             // The other side cancelled / rejected: drop whatever we were showing.
             if !matches!(p.pairing, PairState::None) {
-                p.pairing = PairState::None;
+                p.set_pairing(PairState::None);
                 let name = p.hello.as_ref().map(|h| h.name.clone()).unwrap_or_default();
                 self.log(format!("Pairing with {name} was cancelled"));
             }
             return;
         }
-        if !ok && reason == DECLINED && matches!(p.pairing, PairState::Initiated { .. }) {
-            p.pairing = PairState::Declined;
+        if !ok && reason == DECLINED && matches!(p.pairing, PairState::Initiated { .. } | PairState::Submitted) {
+            p.set_pairing(PairState::Declined);
             self.dirty = true;
             return;
         }
-        if !matches!(p.pairing, PairState::Submitted) {
+        // Success is only ever reported with a proof (`PairAccept`).
+        if ok || !matches!(p.pairing, PairState::Submitted) {
             return;
         }
-        if ok {
-            p.pairing = PairState::None;
-            self.trust(conn);
-        } else if reason == "wrong code" {
-            p.pairing = PairState::Initiated { attempts: 0, error: Some("The other machine rejected the code".into()) };
+        let name = p.hello.as_ref().map(|h| h.name.clone()).unwrap_or_default();
+        if reason == "wrong code" {
+            p.set_pairing(PairState::Initiated {
+                error: Some(format!("Code does not match. Check the code shown on {name}.")),
+            });
+        } else if reason == NOT_ALLOWED_YET {
+            p.set_pairing(PairState::Initiated { error: Some(format!("Click Allow on {name} first, then type the code it shows.")) });
         } else {
-            p.pairing = PairState::None;
-            self.log(format!("Pairing failed: {reason}"));
+            p.set_pairing(PairState::None);
+            self.log(format!("Pairing failed: {reason}. If it keeps failing, the connection may be intercepted."));
         }
         self.dirty = true;
     }
 
-    fn trust(&mut self, conn: ConnId) {
-        let Some(p) = self.peers.get_mut(&conn) else { return };
-        let Some(h) = p.hello.clone() else { return };
-        p.trusted = true;
+    /// Remember a machine as paired. Returns its name.
+    fn trust(&mut self, conn: ConnId) -> Option<String> {
+        let p = self.peers.get_mut(&conn)?;
+        let h = p.hello.clone()?;
+        p.set_trusted(true);
+        p.set_pairing(PairState::None);
         let addr = format!("{}:{}", p.addr.ip(), h.port);
         self.cfg.trusted.retain(|t| t.node_id != h.node_id);
         self.cfg.trusted.push(TrustedPeer {
@@ -974,20 +1185,44 @@ impl Engine {
             fingerprint: p.fingerprint.clone(),
             last_addr: Some(addr),
         });
-        // Place the new machine in the layout and share it.
-        if self.cfg.layout.ensure(h.node_id, &h.name) {
-            self.cfg.layout.version = now_ms();
+        self.dirty = true;
+        Some(h.name)
+    }
+
+    /// Stop trusting a machine and let go of anything shared with it. The
+    /// caller saves and tells the others.
+    fn forget(&mut self, node: Uuid) {
+        self.cfg.trusted.retain(|t| t.node_id != node);
+        self.cfg.layout.placements.retain(|p| p.node_id != node);
+        if let Some((conn, _)) = self.peer_by_node(node) {
+            if matches!(self.control, Control::Remote { conn: c, .. } if c == conn) {
+                let center = self.screen.center();
+                self.return_local(center);
+            }
+            if self.controlled_by == Some(conn) {
+                self.end_controlled();
+            }
+            self.peers.get_mut(&conn).unwrap().set_trusted(false);
         }
-        let layout = self.cfg.layout.clone();
-        self.save();
-        self.log(format!("Paired with {}", h.name));
-        self.adopt_layout(h.layout);
-        if self.cfg.layout.version >= layout.version {
-            self.broadcast_trusted(&Message::Layout(self.cfg.layout.clone()));
+        let offers: Vec<Uuid> = self
+            .transfers
+            .iter()
+            .filter(|t| t.ui.state == TransferState::Pending && t.from.as_ref().is_some_and(|(n, _)| *n == node))
+            .map(|t| t.ui.id)
+            .collect();
+        for id in offers {
+            self.cancel_transfer(id, "no longer paired");
         }
+        self.dirty = true;
     }
 
     // ------------------------------------------------------------ layout
+
+    /// Mark the layout as changed here. Always newer than before, even if
+    /// this machine's clock is behind the others'.
+    fn bump_layout(&mut self) {
+        self.cfg.layout.version = now_ms().max(self.cfg.layout.version + 1);
+    }
 
     fn adopt_layout(&mut self, l: Layout) {
         if l.version > self.cfg.layout.version && l.validate().is_ok() {
@@ -1010,8 +1245,9 @@ impl Engine {
                     self.log(format!("Invalid layout: {e}"));
                     return;
                 }
-                l.version = now_ms().max(self.cfg.layout.version + 1);
+                l.version = self.cfg.layout.version;
                 self.cfg.layout = l;
+                self.bump_layout();
                 let (id, name) = (self.cfg.node_id, self.cfg.name.clone());
                 self.cfg.layout.ensure(id, &name);
                 self.save();
@@ -1024,28 +1260,38 @@ impl Engine {
                     return;
                 };
                 let p = self.peers.get_mut(&conn).unwrap();
-                p.pairing = PairState::Initiated { attempts: 0, error: None };
-                p.send(Message::PairRequest);
+                if p.is_current() {
+                    p.set_pairing(PairState::Initiated { error: None });
+                    p.send(Message::PairRequest);
+                } else {
+                    p.set_pairing(PairState::Outdated);
+                }
                 self.dirty = true;
             }
             Command::SubmitCode(node, code) => {
                 let my_fp = self.identity.fingerprint.clone();
                 let Some((conn, _)) = self.peer_by_node(node) else { return };
                 let p = self.peers.get_mut(&conn).unwrap();
-                let PairState::Initiated { attempts, .. } = p.pairing.clone() else { return };
-                let expected = pairing_code(&my_fp, &p.fingerprint);
+                if !matches!(p.pairing, PairState::Initiated { .. }) {
+                    return;
+                }
                 let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-                if code == expected {
-                    p.pairing = PairState::Submitted;
-                    p.send(Message::PairCode(code));
-                } else if attempts + 1 >= MAX_PAIR_ATTEMPTS {
-                    p.pairing = PairState::None;
-                    self.log("Pairing cancelled: the code did not match. If it keeps failing, the connection may be intercepted.");
+                if code.len() == 6 {
+                    let (exchange, msg) = pairing::start_initiator(&code, &my_fp, &p.fingerprint);
+                    p.set_pairing(PairState::Submitted);
+                    p.pair_exchange = Some(exchange);
+                    p.send(Message::PairStart(msg));
                 } else {
-                    p.pairing = PairState::Initiated {
-                        attempts: attempts + 1,
-                        error: Some("Code does not match. Check the code shown on the other machine.".into()),
-                    };
+                    p.set_pairing(PairState::Initiated { error: Some("The code has 6 digits.".into()) });
+                }
+                self.dirty = true;
+            }
+            Command::AllowPair(node) => {
+                if let Some((conn, _)) = self.peer_by_node(node) {
+                    let p = self.peers.get_mut(&conn).unwrap();
+                    if matches!(p.pairing, PairState::Asking) {
+                        p.set_pairing(PairState::Showing { code: pairing::new_code(), attempts: 0 });
+                    }
                 }
                 self.dirty = true;
             }
@@ -1053,26 +1299,21 @@ impl Engine {
                 if let Some((conn, _)) = self.peer_by_node(node) {
                     let p = self.peers.get_mut(&conn).unwrap();
                     if !matches!(p.pairing, PairState::None) {
-                        p.pairing = PairState::None;
+                        p.set_pairing(PairState::None);
                         p.send(Message::PairResult { ok: false, reason: "cancelled".into() });
                     }
                 }
                 self.dirty = true;
             }
             Command::Unpair(node) => {
-                self.cfg.trusted.retain(|t| t.node_id != node);
-                self.cfg.layout.placements.retain(|p| p.node_id != node);
-                self.cfg.layout.version = now_ms();
-                if let Some((conn, _)) = self.peer_by_node(node) {
-                    self.peers.get_mut(&conn).unwrap().trusted = false;
-                    if let Control::Remote { conn: c, .. } = self.control {
-                        if c == conn {
-                            let center = self.screen.center();
-                            self.return_local(center);
-                        }
-                    }
-                }
                 let name = self.node_name(node);
+                // Tell it, so it doesn't keep trusting this machine. If it's
+                // offline, it is told when it next tries to share something.
+                if let Some((_, p)) = self.peer_by_node(node).filter(|(_, p)| p.is_current()) {
+                    p.send(Message::Unpaired);
+                }
+                self.forget(node);
+                self.bump_layout();
                 self.save();
                 self.broadcast_trusted(&Message::Layout(self.cfg.layout.clone()));
                 self.log(format!("Removed {name}"));
@@ -1091,7 +1332,7 @@ impl Engine {
                 if let Some((conn, _)) = self.peer_by_node(node) {
                     let p = self.peers.get_mut(&conn).unwrap();
                     if !matches!(p.pairing, PairState::None) {
-                        p.pairing = PairState::None;
+                        p.set_pairing(PairState::None);
                         p.send(Message::PairResult { ok: false, reason: "cancelled".into() });
                     }
                 }
@@ -1128,6 +1369,9 @@ impl Engine {
             }
             Command::SetSettings(s) => {
                 self.cfg.settings = s;
+                if !self.cfg.settings.clipboard_enabled || !self.cfg.settings.clipboard_files_enabled {
+                    self.cancel_incoming("sharing copied files was turned off");
+                }
                 self.save();
             }
             Command::SetName(name) => {
@@ -1140,7 +1384,7 @@ impl Engine {
                 if let Some(p) = self.cfg.layout.placements.iter_mut().find(|p| p.node_id == id) {
                     p.name = name;
                 }
-                self.cfg.layout.version = now_ms();
+                self.bump_layout();
                 self.save();
                 let hello = self.hello();
                 for p in self.peers.values() {
@@ -1186,6 +1430,10 @@ impl Engine {
                         tracing::info!("deleted {} of received copies no longer on the clipboard", human_bytes(freed));
                     }
                 });
+            }
+            Command::ClipWritten(hash) => {
+                self.clip_echo = Some((hash, Instant::now()));
+                self.clip_last_hash = Some(hash);
             }
             Command::Repaste(app) => {
                 if self.opts.os_input && paste::front_app() == Some(app) {
@@ -1341,11 +1589,9 @@ impl Engine {
                 };
                 let Some(next) = self.cfg.layout.neighbor(self.cfg.node_id, dir) else { return };
                 let Some(rect) = self.peer_rect(next) else { return };
-                self.edge_push += dx.abs() + dy.abs();
-                if self.edge_push < self.cfg.settings.edge_resistance_px {
+                if !self.pushed_through(dir, dx, dy) {
                     return;
                 }
-                self.edge_push = 0.0;
                 let entry = entry_point(b, (x, y), dir, rect);
                 self.switch_to(next, entry);
             }
@@ -1363,9 +1609,13 @@ impl Engine {
                 } else {
                     None
                 };
+                if dir.is_none() {
+                    self.edge_push = 0.0;
+                }
                 if let Some(dir) = dir {
                     if self.remote_buttons.is_empty() {
-                        if let Some(next) = self.cfg.layout.neighbor(node, dir) {
+                        let next = self.cfg.layout.neighbor(node, dir).filter(|_| self.pushed_through(dir, dx, dy));
+                        if let Some(next) = next {
                             let (cx, cy) = rect.clamp(nx, ny);
                             if next == self.cfg.node_id {
                                 let entry = entry_point(rect, (cx, cy), dir, self.screen);
@@ -1387,6 +1637,20 @@ impl Engine {
                 self.send_to(conn, Message::Input(InputEvent::MouseMove { x: cx, y: cy }));
             }
         }
+    }
+
+    /// Count motion against a shared edge; true once it exceeds the edge
+    /// resistance. Only motion towards the edge counts, not along it.
+    fn pushed_through(&mut self, dir: Direction, dx: f64, dy: f64) -> bool {
+        self.edge_push += match dir {
+            Direction::Left | Direction::Right => dx.abs(),
+            Direction::Up | Direction::Down => dy.abs(),
+        };
+        if self.edge_push < self.cfg.settings.edge_resistance_px {
+            return false;
+        }
+        self.edge_push = 0.0;
+        true
     }
 
     fn release_remote(&mut self, conn: ConnId) {
@@ -1461,6 +1725,7 @@ impl Engine {
 
     fn end_controlled(&mut self) {
         self.controlled_by = None;
+        self.remote_paste_v = false;
         let keys: Vec<u16> = self.injected_keys.drain().collect();
         let buttons: Vec<MouseButton> = self.injected_buttons.drain().collect();
         for code in keys {
@@ -1475,7 +1740,9 @@ impl Engine {
     // ------------------------------------------------------------ clipboard
 
     fn read_clipboard(&mut self) {
-        if !self.cfg.settings.clipboard_enabled || !self.peers.values().any(|p| p.trusted) {
+        // Files waiting for a paste are dropped by a newer copy here, even if
+        // nobody is connected to share it with.
+        if !self.cfg.settings.clipboard_enabled || !(self.paste_armed() || self.peers.values().any(|p| p.trusted)) {
             // Not shared, but received copies no longer on the clipboard
             // still have to go.
             self.check_cache();
@@ -1497,8 +1764,13 @@ impl Engine {
                 if lists_files {
                     let _ = cmd_tx.send(Command::PruneCache(Vec::new()));
                 }
-                if !d.is_empty() {
-                    let _ = tx.send(d);
+                let _ = tx.send(d);
+            }
+            // macOS shares it already, and it may be the very files the other
+            // machine just offered: not a new copy.
+            Ok(Clip::Universal) => {
+                if lists_files {
+                    let _ = cmd_tx.send(Command::PruneCache(Vec::new()));
                 }
             }
             // Only names and sizes are collected here; contents are streamed
@@ -1528,7 +1800,7 @@ impl Engine {
             }
             let in_use = match cb.map(|cb| cb.read(ReadOptions { files: true })) {
                 Some(Ok(Clip::Files(paths))) => paths,
-                Some(Ok(Clip::Data(_))) | None => Vec::new(),
+                Some(Ok(Clip::Data(_) | Clip::Universal)) | None => Vec::new(),
                 // Unsure what is on the clipboard: keep everything.
                 Some(Err(_)) => return,
             };
@@ -1538,12 +1810,21 @@ impl Engine {
 
     fn broadcast_clipboard(&mut self, data: ClipboardData) {
         let hash = clip_hash(&data);
+        if self.clip_echo.is_some_and(|(h, at)| h == hash && at.elapsed() < ECHO_WINDOW) {
+            return; // we put this there ourselves
+        }
+        // Something was copied here: whatever waited for a paste is older,
+        // even if the new content can't be shared.
+        self.cancel_incoming("replaced by a newer copy");
+        self.supersede_local_offer();
+        if data.is_empty() {
+            self.clip_last_hash = None;
+            return;
+        }
         if self.clip_last_hash == Some(hash) {
             return;
         }
         self.clip_last_hash = Some(hash);
-        self.supersede_local_offer();
-        self.cancel_incoming("replaced by a newer copy");
         let what = describe_clip(&data);
         self.broadcast_trusted(&Message::Clipboard(data));
         tracing::info!("shared clipboard ({what})");
@@ -1554,12 +1835,22 @@ impl Engine {
             return;
         }
         let Some(cb) = self.clipboard.clone() else { return };
-        self.clip_last_hash = Some(clip_hash(&data));
-        self.clip_ignore_until = Instant::now() + Duration::from_millis(1500);
+        let hash = clip_hash(&data);
+        self.clip_echo = Some((hash, Instant::now()));
+        self.clip_last_hash = Some(hash);
         self.clip_pending = None;
+        let cmd_tx = self.cmd_tx.clone();
+        let files = self.cfg.settings.clipboard_files_enabled;
         tokio::task::spawn_blocking(move || {
             if let Err(e) = cb.write(data) {
                 tracing::warn!("clipboard write failed: {e}");
+                return;
+            }
+            // The system may convert what we wrote (e.g. images). Remember it
+            // the way it reads back, or it would look like a new copy and be
+            // sent back and forth.
+            if let Ok(Clip::Data(d)) = cb.read(ReadOptions { files }) {
+                let _ = cmd_tx.send(Command::ClipWritten(clip_hash(&d)));
             }
         });
     }
@@ -1632,6 +1923,7 @@ impl Engine {
                 // here, where the files were copied, instead of failing later
                 // on the machine that pastes them.
                 self.supersede_local_offer();
+                self.cancel_incoming("replaced by a newer copy");
                 self.push_transfer(Xfer {
                     ui: UiTransfer {
                         id: Uuid::new_v4(),
@@ -1681,6 +1973,8 @@ impl Engine {
         }
         let Some(h) = self.peers.get(&conn).and_then(|p| p.hello.clone()) else { return };
         self.supersede_local_offer();
+        // Copying the same text as before is news again after this.
+        self.clip_last_hash = None;
         self.cancel_incoming("replaced by a newer copy");
         self.push_transfer(Xfer {
             ui: UiTransfer {
@@ -1920,7 +2214,6 @@ impl Engine {
                         if let (Some(folder), Some(_)) = (&saved_to, &paths) {
                             self.log(format!("Saved {label} from {peer} to {folder}"));
                         } else if let (Some(paths), Some(cb)) = (paths, self.clipboard.clone()) {
-                            self.clip_ignore_until = Instant::now() + Duration::from_millis(1500);
                             self.clip_pending = None;
                             let cmd_tx = self.cmd_tx.clone();
                             tokio::task::spawn_blocking(move || match cb.write_files(paths.clone()) {
@@ -1972,9 +2265,9 @@ impl Engine {
                 PairState::Initiated { error, .. } => Some(UiPairing::EnterCode { error: error.clone() }),
                 PairState::Submitted => Some(UiPairing::EnterCode { error: None }),
                 PairState::Declined => Some(UiPairing::Declined),
-                PairState::Showing { .. } => Some(UiPairing::ShowCode {
-                    code: pairing_code(&self.identity.fingerprint, &p.fingerprint),
-                }),
+                PairState::Outdated => Some(UiPairing::Outdated),
+                PairState::Asking => Some(UiPairing::Asking),
+                PairState::Showing { code, .. } => Some(UiPairing::ShowCode { code: code.clone() }),
             };
             peers.push(UiPeer {
                 node_id: h.node_id,
@@ -2071,11 +2364,11 @@ fn addr_matches(a: &str, b: &SocketAddr) -> bool {
 
 fn clip_hash(d: &ClipboardData) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(d.text.as_deref().unwrap_or("").as_bytes());
-    h.update([0]);
-    h.update(d.html.as_deref().unwrap_or("").as_bytes());
-    h.update([0]);
-    h.update(d.image_png.as_deref().map(|b| b.len().to_le_bytes()).unwrap_or_default());
+    for part in [d.text.as_deref().map(str::as_bytes), d.html.as_deref().map(str::as_bytes), d.rtf.as_deref().map(str::as_bytes), d.image_png.as_deref()] {
+        let part = part.unwrap_or_default();
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
     h.finalize().into()
 }
 

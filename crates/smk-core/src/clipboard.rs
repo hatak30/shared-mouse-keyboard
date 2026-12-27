@@ -6,13 +6,14 @@
 //! are placed back on the receiver's clipboard as file references.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use clipboard_rs::common::RustImage;
 use clipboard_rs::{
     Clipboard, ClipboardContent, ClipboardContext, ClipboardHandler, ClipboardWatcher,
     ClipboardWatcherContext, ContentFormat, RustImageData,
 };
+use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::protocol::ClipboardData;
@@ -22,10 +23,12 @@ pub struct ReadOptions {
 }
 
 /// What is on the local clipboard.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Clip {
     Data(ClipboardData),
     Files(Vec<PathBuf>),
+    /// Copied on another Apple device and shared by macOS itself.
+    Universal,
 }
 
 enum Cmd {
@@ -112,6 +115,58 @@ impl ClipboardHandle {
     }
 }
 
+/// An in-memory clipboard for tests, so they don't touch the real one.
+#[derive(Clone)]
+pub struct FakeClipboard(Arc<Mutex<(Clip, Option<UnboundedSender<()>>)>>);
+
+impl Default for FakeClipboard {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new((Clip::Data(ClipboardData::default()), None))))
+    }
+}
+
+impl FakeClipboard {
+    /// The user copies something.
+    pub fn copy(&self, clip: Clip) {
+        let mut s = self.0.lock();
+        s.0 = clip;
+        if let Some(tx) = &s.1 {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn content(&self) -> Clip {
+        self.0.lock().0.clone()
+    }
+
+    pub(crate) fn start(&self, changed: UnboundedSender<()>) -> ClipboardHandle {
+        self.0.lock().1 = Some(changed);
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            for cmd in rx {
+                match cmd {
+                    Cmd::Read(_, reply) => {
+                        let _ = reply.send(Ok(me.content()));
+                    }
+                    Cmd::Write(mut data, reply) => {
+                        // Like real ones, it doesn't return exactly what was
+                        // written.
+                        data.html = data.html.map(|h| format!("<meta>{h}"));
+                        me.copy(Clip::Data(data));
+                        let _ = reply.send(Ok(()));
+                    }
+                    Cmd::WriteFiles(paths, reply) => {
+                        me.copy(Clip::Files(paths));
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+            }
+        });
+        ClipboardHandle { tx }
+    }
+}
+
 fn err(e: Box<dyn std::error::Error + Send + Sync>) -> anyhow::Error {
     anyhow::anyhow!("{e}")
 }
@@ -122,7 +177,7 @@ fn read(ctx: &ClipboardContext, opts: &ReadOptions) -> anyhow::Result<Clip> {
         // Copied on another Apple device: macOS already shares it, and
         // reading it here would make macOS download it right away ("Pasting
         // from …"), even though nobody pasted.
-        return Ok(Clip::Data(data));
+        return Ok(Clip::Universal);
     }
     if ctx.has(ContentFormat::Files) {
         if !opts.files {

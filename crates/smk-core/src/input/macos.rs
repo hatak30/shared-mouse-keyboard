@@ -166,6 +166,7 @@ fn handle_event(
         if !port.is_null() {
             unsafe { CGEventTapEnable(port, true) };
         }
+        shared.forget_buttons();
         return CallbackResult::Keep;
     }
     if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == INJECTED_MAGIC {

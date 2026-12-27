@@ -192,12 +192,15 @@
     <div class="modal-box">
       <h2>Pairing request</h2>
       <p><strong id="pair-modal-name"></strong> wants to pair with this machine.</p>
-      <p>Type this code on <span id="pair-modal-name2"></span>:</p>
-      <div id="pair-modal-code" class="bigcode"></div>
-      <p class="muted small">Only accept if you started the pairing yourself. The code is different if someone intercepts the connection.</p>
+      <div id="pair-modal-show">
+        <p>Type this code on <span id="pair-modal-name2"></span>:</p>
+        <div id="pair-modal-code" class="bigcode"></div>
+      </div>
+      <p class="muted small">Only allow this if you started the pairing yourself. A paired machine can type here and read what you copy.</p>
       <div class="actions end">
         <button id="pair-modal-block" class="btn danger" title="Reject and decline all future requests from this machine">Block machine</button>
         <button id="pair-modal-cancel" class="btn">Reject</button>
+        <button id="pair-modal-allow" class="btn primary">Allow</button>
       </div>
     </div>
   </div>

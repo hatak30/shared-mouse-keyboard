@@ -19,6 +19,7 @@ dirs = "6"
 hostname = "0.4"
 rand = "0.9"
 sha2 = "0.10"
+spake2 = "0.4"
 hex = "0.4"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }

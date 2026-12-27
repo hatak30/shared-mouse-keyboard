@@ -7,6 +7,7 @@
 //! disk. Mouse and keyboard traffic never waits behind a file, memory use is
 //! constant, and there is no size limit beyond free disk space.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,9 +82,13 @@ fn mtime_of(meta: &std::fs::Metadata) -> Option<u64> {
 pub fn scan(paths: &[PathBuf]) -> std::io::Result<LocalOffer> {
     let mut entries = Vec::new();
     let mut sources = Vec::new();
+    let mut taken = HashSet::new();
     for p in paths {
-        let base = p.parent().unwrap_or(Path::new(""));
-        walk(p, base, &mut entries, &mut sources).map_err(|e| unreadable(p, e))?;
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // Files copied from different folders can have the same name.
+        let name = free_name(&name, |n| taken.contains(&n.to_lowercase()));
+        taken.insert(name.to_lowercase());
+        walk(p, &name, &mut entries, &mut sources).map_err(|e| unreadable(p, e))?;
     }
     let total = entries.iter().map(|e: &FileMeta| e.size).sum();
     Ok(LocalOffer {
@@ -92,23 +97,18 @@ pub fn scan(paths: &[PathBuf]) -> std::io::Result<LocalOffer> {
     })
 }
 
-fn walk(p: &Path, base: &Path, entries: &mut Vec<FileMeta>, sources: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// `rel`: the path of `p` within the offer.
+fn walk(p: &Path, rel: &str, entries: &mut Vec<FileMeta>, sources: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(p)?;
-    let rel = p
-        .strip_prefix(base)
-        .unwrap_or(p)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
     if meta.is_dir() {
-        entries.push(FileMeta { rel_path: rel, is_dir: true, size: 0, mtime: mtime_of(&meta) });
+        entries.push(FileMeta { rel_path: rel.into(), is_dir: true, size: 0, mtime: mtime_of(&meta) });
         sources.push(p.to_path_buf());
         let mut children: Vec<PathBuf> = std::fs::read_dir(p)?.flatten().map(|e| e.path()).collect();
         children.sort();
         for c in children {
             // Unreadable entries inside a folder are skipped, not fatal.
-            if let Err(e) = walk(&c, base, entries, sources) {
+            let name = c.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Err(e) = walk(&c, &format!("{rel}/{name}"), entries, sources) {
                 tracing::warn!("skipping {}: {e}", c.display());
             }
         }
@@ -116,7 +116,7 @@ fn walk(p: &Path, base: &Path, entries: &mut Vec<FileMeta>, sources: &mut Vec<Pa
         // Checked now, not when another machine asks for it: macOS lets us
         // see files in protected places (e.g. Mail attachments) but not open them.
         std::fs::File::open(p)?;
-        entries.push(FileMeta { rel_path: rel, is_dir: false, size: meta.len(), mtime: mtime_of(&meta) });
+        entries.push(FileMeta { rel_path: rel.into(), is_dir: false, size: meta.len(), mtime: mtime_of(&meta) });
         sources.push(p.to_path_buf());
     }
     Ok(())
@@ -210,7 +210,12 @@ pub async fn receive<R: AsyncRead + Unpin>(
             if let Some(parent) = t.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            tokio::fs::File::create(&t).await?;
+            // Two files must never end up in one (names differing only in
+            // upper/lower case, or a sender older than 0.4.5).
+            tokio::fs::File::create_new(&t).await.map_err(|err| match err.kind() {
+                std::io::ErrorKind::AlreadyExists => anyhow::anyhow!("two of the copied files are named {}", e.rel_path),
+                _ => err.into(),
+            })?;
         }
         targets.push(t);
     }
@@ -275,16 +280,18 @@ pub fn move_into(items: &[PathBuf], folder: &Path) -> std::io::Result<Vec<PathBu
 
 /// `folder/name`, or `folder/name 2.ext`, `name 3.ext`… if taken.
 pub fn unique_path(folder: &Path, name: &Path) -> PathBuf {
-    let first = folder.join(name);
-    if std::fs::symlink_metadata(&first).is_err() {
-        return first;
+    folder.join(free_name(&name.to_string_lossy(), |n| std::fs::symlink_metadata(folder.join(n)).is_ok()))
+}
+
+/// `name`, or `name 2.ext`, `name 3.ext`… if taken.
+fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_string();
     }
-    let stem = name.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = name.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (2..)
-        .map(|n| folder.join(format!("{stem} {n}{ext}")))
-        .find(|p| std::fs::symlink_metadata(p).is_err())
-        .expect("some free name")
+    let path = Path::new(name);
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2..).map(|n| format!("{stem} {n}{ext}")).find(|n| !taken(n)).expect("some free name")
 }
 
 /// Default root for received files.
@@ -400,6 +407,31 @@ mod tests {
         assert_eq!(safe_join(d, "C:/Windows"), None);
         assert_eq!(safe_join(d, "a\\..\\b"), None);
         assert_eq!(safe_join(d, ""), None);
+    }
+
+    #[tokio::test]
+    async fn same_name_from_different_folders_stays_separate() {
+        let tmp = std::env::temp_dir().join(format!("smk-same-{}", Uuid::new_v4()));
+        for (d, text) in [("a", "AAAA"), ("b", "BB")] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+            std::fs::write(tmp.join(d).join("x.txt"), text).unwrap();
+        }
+        let local = scan(&[tmp.join("a/x.txt"), tmp.join("b/x.txt")]).unwrap();
+        let offer = local.offer.clone();
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let sender = tokio::spawn(async move { send(&mut a, &local, |_| {}).await });
+        let got = receive(&mut b, &offer, &tmp.join("dst"), |_| {}).await.unwrap();
+        sender.await.unwrap().unwrap();
+        assert_eq!(got, vec![tmp.join("dst/x.txt"), tmp.join("dst/x 2.txt")]);
+        assert_eq!(std::fs::read_to_string(&got[0]).unwrap(), "AAAA");
+        assert_eq!(std::fs::read_to_string(&got[1]).unwrap(), "BB");
+
+        // An older sender still offers the same name twice: refuse, don't mix.
+        let mut bad = offer.clone();
+        bad.entries[1].rel_path = "x.txt".into();
+        let (_a, mut b) = tokio::io::duplex(1024);
+        assert!(receive(&mut b, &bad, &tmp.join("dst2"), |_| {}).await.is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

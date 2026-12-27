@@ -84,6 +84,34 @@ impl Layout {
         true
     }
 
+    /// Add the machines of `other` that are missing here, keeping them in the
+    /// same arrangement relative to each other. Existing machines don't move.
+    /// Used when two machines (each possibly with neighbours) get paired.
+    pub fn merge(&mut self, other: &Layout) {
+        let missing: Vec<&Placement> = other.placements.iter().filter(|p| self.position(p.node_id).is_none()).collect();
+        let Some(min_x) = missing.iter().map(|p| p.x).min() else { return };
+        let fits = |dx: i32, dy: i32| {
+            missing.iter().all(|m| !self.placements.iter().any(|p| (p.x, p.y) == (m.x.saturating_add(dx), m.y.saturating_add(dy))))
+        };
+        // Line them up with a machine both layouts know, if there's room.
+        let aligned = other
+            .placements
+            .iter()
+            .filter_map(|o| self.position(o.node_id).map(|(x, y)| (x.saturating_sub(o.x), y.saturating_sub(o.y))))
+            .find(|(dx, dy)| fits(*dx, *dy));
+        // Otherwise put them to the right of everything.
+        let (dx, dy) = aligned.unwrap_or_else(|| {
+            let right = self.placements.iter().map(|p| p.x.saturating_add(1)).max().unwrap_or(0);
+            let row = missing.iter().find(|p| p.x == min_x).map_or(0, |p| p.y);
+            (right.saturating_sub(min_x), 0i32.saturating_sub(row))
+        });
+        let added: Vec<Placement> = missing
+            .into_iter()
+            .map(|p| Placement { x: p.x.saturating_add(dx), y: p.y.saturating_add(dy), ..p.clone() })
+            .collect();
+        self.placements.extend(added);
+    }
+
     /// Validate an edited layout: no two machines may share a cell.
     pub fn validate(&self) -> Result<(), String> {
         for (i, a) in self.placements.iter().enumerate() {
@@ -123,6 +151,28 @@ mod tests {
         assert_eq!(layout.neighbor(a, Direction::Up), None);
         assert_eq!(layout.neighbor(b, Direction::Down), None);
         assert!(layout.validate().is_ok());
+    }
+
+    #[test]
+    fn merge_keeps_both_arrangements() {
+        let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+        let l = |v: &[(usize, i32, i32)]| Layout {
+            version: 1,
+            placements: v.iter().map(|(i, x, y)| Placement { node_id: ids[*i], name: i.to_string(), x: *x, y: *y }).collect(),
+        };
+        // Nothing in common: the other group goes to the right, as it was.
+        let mut a = l(&[(0, 0, 0), (1, 1, 0)]);
+        a.merge(&l(&[(2, 5, 3), (3, 5, 4)]));
+        assert_eq!(a, l(&[(0, 0, 0), (1, 1, 0), (2, 2, 0), (3, 2, 1)]));
+        // Machine 1 in common: lined up with it.
+        let mut a = l(&[(0, 0, 0), (1, 1, 0)]);
+        a.merge(&l(&[(1, 0, 0), (2, 0, 1)]));
+        assert_eq!(a, l(&[(0, 0, 0), (1, 1, 0), (2, 1, 1)]));
+        // In common, but its place is taken: to the right.
+        let mut a = l(&[(0, 0, 0), (1, 1, 0)]);
+        a.merge(&l(&[(1, 1, 0), (2, 0, 0)]));
+        assert_eq!(a, l(&[(0, 0, 0), (1, 1, 0), (2, 2, 0)]));
+        assert!(a.validate().is_ok());
     }
 
     #[test]

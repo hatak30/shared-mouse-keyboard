@@ -71,7 +71,7 @@ Keys are sent in a neutral format (Linux evdev key codes), so a key pressed on o
 1. [Download](#download) and start the app on every computer.
 2. Grant the permissions shown on the **Permissions** tab (details below).
 3. Open the **Machines** tab. Your other computers appear within a few seconds. Click **Pair** on one of them.
-4. The other computer shows a 6‑digit code. Type it into the first one. You only need to do this once per pair of machines.
+4. On the other computer, click **Allow**. It shows a 6‑digit code. Type it into the first one. You only need to do this once per pair of machines.
 5. Open the **Layout** tab, drag the machines to match your desk, and click **Save layout**. The layout is shared with every paired machine.
 
 **Busy networks.** Every machine on the network that runs the app appears in **Machines**. Use the search box and the *All / Paired / Not paired* filter to find the right one. To stop a machine from bothering you, click **Block** on it, or **Block machine** in its pairing request. Its requests are then declined automatically, and it is hidden from the list (unblock it at the bottom of the tab). You can also turn off **Settings → Pairing → Allow other machines to send pairing requests**. You can still pair by clicking **Pair** on this machine.
@@ -145,7 +145,8 @@ Machines must be able to reach each other on these ports. If broadcast is blocke
 
 - Each installation generates a private key and a self-signed certificate on first start. They're stored in the config directory, and the key file is readable only by the user.
 - Every connection is TLS 1.2/1.3 with mutual authentication, so both sides prove they hold their private key.
-- Pairing derives a 6‑digit code from **both** certificate fingerprints. The code is shown on one machine and typed into the other. If someone intercepts the connection, the fingerprints differ, the code doesn't match, and pairing fails. After 3 wrong attempts, pairing is cancelled.
+- Pairing needs a person at both machines: one has to click **Allow**, and then shows a random 6‑digit code to type into the other. The code itself is never sent. Both machines prove they know it with a password-authenticated key exchange (SPAKE2) tied to both certificate fingerprints, so neither a stranger nor someone intercepting the connection can work it out. After 3 wrong attempts, pairing is cancelled.
+- Unpairing on one machine also unpairs the other (or as soon as it's back online).
 - Unpaired machines can only exchange pairing messages. Input, clipboard and layout updates from them are ignored. Blocked machines (and every machine, when pairing requests are turned off) get the same "declined" answer, so a blocked machine can't tell it was blocked.
 - Files received through the clipboard are written to a cache directory, and paths that try to escape it are rejected.
 
@@ -215,7 +216,8 @@ The integration test (`crates/smk-core/tests/two_peers.rs`) starts two engines t
 crates/smk-core/       core engine (no UI)
   src/engine.rs        connection management, switching logic, clipboard & layout sync
   src/net.rs           TLS transport, framing
-  src/tls.rs           identity, certificate fingerprints, pairing codes
+  src/tls.rs           identity, certificate fingerprints
+  src/pairing.rs       pairing code and key exchange (SPAKE2)
   src/discovery.rs     UDP broadcast discovery
   src/protocol.rs      wire messages
   src/layout.rs        grid layout & neighbour lookup
